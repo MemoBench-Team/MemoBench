@@ -47,7 +47,7 @@ DISPLAY_ORDER = (
 
 # Pretty names for display
 PRETTY_NAMES = {
-    "VisualQuality":          "VisQual",
+    "VisualQuality":          "VisComp",
     "MotionSmoothness":       "MotSmooth",
     "ObjIdentityConsistency": "ObjConsist",
     "Geo3DConsistency":       "3DConsist",
@@ -72,6 +72,8 @@ MODEL_DISPLAY_NAMES = {
     "open-sora":              "Open-SoRA",
     "ltx-video":              "LTX-Video",
     "cogvideo":               "CogVideoX",
+    "worldplay":              "HunyuanWorldPlay",
+    "gamecraft":              "HunyuanGameCraft",
 }
 
 # Map variant directory names to a canonical key (lowercase)
@@ -94,11 +96,15 @@ _CANONICAL_KEY = {
     "LTX-Video":             "ltx-video",
     "cogvideo":              "cogvideo",
     "CogVideoX":             "cogvideo",
+    "cogvideox":             "cogvideo",
+    "fantasyworld":          "fantasy-world",
+    "hunyuanworldplay":      "worldplay",
+    "hunyuangamecraft":      "gamecraft",
 }
 
 
 def _canonicalize(name: str) -> str:
-    return _CANONICAL_KEY.get(name, name.lower())
+    return _CANONICAL_KEY.get(name, _CANONICAL_KEY.get(name.lower(), name.lower()))
 
 
 
@@ -204,6 +210,7 @@ def aggregate_model(
     eval_df: pd.DataFrame | None = None,
     ors_df: pd.DataFrame | None = None,
     vqa_df: pd.DataFrame | None = None,
+    camctrl_scale: str = "percent",
 ) -> dict:
     """Compute mean scores for one model across all clips."""
     row = {"Model": MODEL_DISPLAY_NAMES.get(model_name, model_name)}
@@ -211,15 +218,21 @@ def aggregate_model(
     # Automated metrics (already 0-100 composite scores)
     if eval_df is not None:
         for m in AUTOMATED_METRICS:
-            # ImageReward is stored raw (can be negative); prefer the 0-100 _pct
-            # column so the displayed value is on the same scale as the paper table.
-            if m == "ImageRewardScore" and "ImageRewardScore_pct" in eval_df.columns:
-                row[m] = eval_df["ImageRewardScore_pct"].mean(skipna=True)
+            # Real prompts are optional diagnostics. Table 2 uses synthetic clips only.
+            if m == "ImageRewardScore":
+                col = "ImageRewardScore_pct" if "ImageRewardScore_pct" in eval_df else m
+                scores = eval_df
+                if "data_type" in scores:
+                    split = scores["data_type"].astype("string").str.strip().str.lower()
+                    scores = scores.loc[split.eq("synthetic")]
+                row[m] = scores[col].mean(skipna=True) if col in scores else np.nan
                 continue
             if m in eval_df.columns:
                 val = eval_df[m].mean(skipna=True)
-                # CameraControllability: camfix files store as 0-1, others as 0-100
-                if m == "CameraControllability" and val < 1:
+                # run_eval.py exports percentages. A low mean cannot identify the unit.
+                if m == "CameraControllability" and camctrl_scale == "fraction":
+                    if not eval_df[m].dropna().between(0, 1).all():
+                        raise ValueError(f"{model_name}: expected fractional CamCtrl values in [0, 1]")
                     val *= 100
                 row[m] = val
             else:
@@ -252,15 +265,47 @@ def aggregate_model(
     return row
 
 
+def _select_split(frames, split):
+    selected = {}
+    for model, df in frames.items():
+        if "data_type" not in df.columns:
+            raise ValueError(f"{model}: --subset requires data_type in the per-clip CSV")
+        kinds = df["data_type"].astype("string").str.strip().str.lower()
+        if not kinds.isin(["synthetic", "real"]).all():
+            raise ValueError(f"{model}: expected only synthetic or real in data_type")
+        rows = df.loc[kinds == split]
+        if not rows.empty:
+            selected[model] = rows
+    return selected
+
+
 def build_leaderboard(
     eval_dir: str | None = None,
     ors_dir: str | None = None,
     vqa_dir: str | None = None,
+    subset: str = "all",
+    camctrl_scale: str = "percent",
 ) -> pd.DataFrame:
     """Build the full leaderboard DataFrame."""
     eval_data = load_eval_results(eval_dir) if eval_dir else {}
     ors_data = load_ors_results(ors_dir) if ors_dir else {}
-    vqa_data = load_vqa_results(vqa_dir) if vqa_dir else {}
+    # Older exports have no protocol column. Keep them readable, but flag mixed runs.
+    versions = set()
+    for frames in (eval_data, ors_data):
+        for df in frames.values():
+            if "protocol" in df:
+                versions.update(df["protocol"].fillna("unversioned").astype(str))
+            else:
+                versions.add("unversioned")
+    if len(versions) > 1:
+        print("Warning: mixed evaluation protocols (" + ", ".join(sorted(versions)) +
+              "). Rescore with the same version before comparing results.", file=sys.stderr)
+
+    # The official VQA question bank covers synthetic clips only.
+    vqa_data = load_vqa_results(vqa_dir) if vqa_dir and subset != "real" else {}
+    if subset != "all":
+        eval_data = _select_split(eval_data, subset)
+        ors_data = _select_split(ors_data, subset)
 
     # Union of all model keys
     all_models = sorted(
@@ -277,6 +322,7 @@ def build_leaderboard(
             eval_df=eval_data.get(model),
             ors_df=ors_data.get(model),
             vqa_df=vqa_data.get(model),
+            camctrl_scale=camctrl_scale,
         )
         rows.append(row)
 
@@ -728,16 +774,23 @@ def main():
     parser.add_argument("--subset", choices=["synthetic", "real", "all"],
                         default="all",
                         help="Filter clips by data type before aggregation")
+    parser.add_argument("--camctrl-scale", choices=["percent", "fraction"], default="percent",
+                        help="CamCtrl unit across all input CSVs. Use fraction for legacy 0-1 files.")
     args = parser.parse_args()
+    if args.load and (args.subset != "all" or args.camctrl_scale != "percent"):
+        parser.error("Use per-clip CSVs for split selection or CamCtrl conversion. --load is already aggregated.")
 
     if args.load:
         df = pd.read_csv(args.load)
     else:
         if not any([args.eval_dir, args.ors_dir, args.vqa_dir]):
             parser.error("Provide at least one of --eval-dir, --ors-dir, --vqa-dir")
-        df = build_leaderboard(args.eval_dir, args.ors_dir, args.vqa_dir)
+        df = build_leaderboard(args.eval_dir, args.ors_dir, args.vqa_dir,
+                               subset=args.subset, camctrl_scale=args.camctrl_scale)
 
-    # Sort
+    # Retain the old visual composite label as a sorting alias.
+    if args.sort == "VisQual":
+        args.sort = "VisComp"
     if args.sort:
         key = args.sort
         for k, v in PRETTY_NAMES.items():
@@ -755,7 +808,7 @@ def main():
 
     # Display
     if args.format == "terminal":
-        print_terminal(df, sort_by=args.sort)
+        print_terminal(df)
     elif args.format == "markdown":
         print(format_markdown(df))
     elif args.format == "latex":

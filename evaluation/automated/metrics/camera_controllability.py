@@ -242,7 +242,7 @@ def camera_controllability_score(
     Measures what fraction of the GT camera trajectory the generated video
     actually follows, using Absolute Trajectory Error (ATE) on rotations:
 
-      coverage = max(0, 1 - ATE_rot / total_GT_rotation)
+      coverage = max(0, 1 - ATE_rot / max(10, total_GT_rotation))
 
     where:
       ATE_rot          = RMSE of per-frame geodesic error after first-frame
@@ -252,7 +252,7 @@ def camera_controllability_score(
 
     Interpretation:
       1.0 (100%) — generated camera perfectly follows GT trajectory
-      0.0 (  0%) — static camera or completely wrong trajectory
+      0.0 (  0%) — ATE meets or exceeds the denominator
 
     All N generated frames are passed to MapAnything in a single forward pass.
 
@@ -262,8 +262,6 @@ def camera_controllability_score(
     gt_poses  : (N, 4, 4) array of c2w poses aligned to gen frames
     K         : (3, 3) intrinsics (kept for API compat, unused)
     tau_deg   : unused, kept for API compatibility
-    min_gt_rotation_deg : minimum GT rotation denominator (avoids div-by-zero
-                          for near-static GT trajectories)
 
     Returns
     -------
@@ -276,15 +274,13 @@ def camera_controllability_score(
     N = frames.num_frames
     sample_indices = list(range(N))
 
-    # Estimate poses from generated frames
+    invalid = dict(camera_controllability=None, ate_rot_deg=None,
+                   total_gt_rotation_deg=None, mean_rot_error_deg=None)
+    if gt_poses is None or len(gt_poses) < 2:
+        return invalid
     est_poses = _estimate_poses_mapanything(frames, sample_indices, device)
     if est_poses is None or len(est_poses) < 2:
-        return {
-            "camera_controllability": None,
-            "ate_rot_deg":            None,
-            "total_gt_rotation_deg":  None,
-            "mean_rot_error_deg":     None,
-        }
+        return invalid
 
     # GT poses are already aligned to all N gen frames
     gt_sampled = gt_poses
@@ -300,10 +296,13 @@ def camera_controllability_score(
     # Total GT rotation: end-to-end geodesic distance
     total_gt_rot = _geodesic_deg(R_gt[0].T @ R_gt[-1], np.eye(3))
 
-    # Coverage score: fraction of GT trajectory followed
-    min_gt_rotation_deg = 10.0
-    denom    = max(total_gt_rot, min_gt_rotation_deg)
-    coverage = max(0.0, 1.0 - ate_rot / denom)
+    # Use the exported angles so Eq. (7) can be reproduced from the CSV.
+    # Retain full score precision until the aggregate is displayed.
+    if not np.isfinite([ate_rot, total_gt_rot]).all():
+        return invalid
+    ate_rot = round(ate_rot, 3)
+    total_gt_rot = round(total_gt_rot, 3)
+    coverage = max(0.0, 1.0 - ate_rot / max(10.0, total_gt_rot))
 
     gt_rels  = _relative_rotations(gt_sampled[:n])
     est_rels = _relative_rotations(np.array(R_est))
@@ -311,8 +310,8 @@ def camera_controllability_score(
     mean_err = float(np.mean(frame_errors))
 
     return {
-        "camera_controllability": round(coverage,      4),
-        "ate_rot_deg":            round(ate_rot,        3),
-        "total_gt_rotation_deg":  round(total_gt_rot,   3),
+        "camera_controllability": coverage,
+        "ate_rot_deg":            ate_rot,
+        "total_gt_rotation_deg":  total_gt_rot,
         "mean_rot_error_deg":     round(mean_err,        3),
     }

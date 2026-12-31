@@ -19,7 +19,7 @@ def _load_raft(device: str = None):
     _raft_device = device
 
     from torchvision.models.optical_flow import raft_large, Raft_Large_Weights
-    _raft = raft_large(weights=Raft_Large_Weights.DEFAULT).to(device).eval()
+    _raft = raft_large(weights=Raft_Large_Weights.C_T_SKHT_V2).to(device).eval()
     return _raft, _raft_device
 
 
@@ -33,9 +33,12 @@ def _to_tensor(img_bgr: np.ndarray, device: str) -> torch.Tensor:
 def _warp_error(model, device: str,
                 img1: np.ndarray, img2: np.ndarray) -> float:
     """
-    RAFT flow img1→img2, warp img1, return mean L1 photometric error.
-    Frames are padded to the next multiple of 8 as required by RAFT,
-    then the flow is cropped back to the original dimensions.
+    Return the mean absolute RGB difference between I1(x) and I2(x + F12(x)).
+
+    RAFT receives RGB in [-1, 1] with replicated padding to a multiple of 8.
+    Crop the forward flow to the original grid, then sample the second frame
+    with bilinear interpolation and border replication. Both images used
+    for the error calculation are on the [0, 1] scale.
     """
     t1 = _to_tensor(img1, device)
     t2 = _to_tensor(img2, device)
@@ -52,7 +55,8 @@ def _warp_error(model, device: str,
         t1_in, t2_in = t1, t2
 
     # RAFT returns a list of refinements; the last is the finest estimate
-    flow = model(t1_in, t2_in)[-1]   # [1, 2, H', W']
+    # The flow estimator consumes [-1, 1]. Photometric error remains on [0, 1].
+    flow = model(2.0 * t1_in - 1.0, 2.0 * t2_in - 1.0)[-1]   # [1, 2, H', W']
 
     # Crop flow back to original spatial size before computing warp
     flow = flow[:, :, :H, :W]        # [1, 2, H, W]
@@ -66,34 +70,30 @@ def _warp_error(model, device: str,
     wy = (gy + flow[0, 1]) / (H - 1) * 2.0 - 1.0
     grid = torch.stack([wx, wy], dim=-1).unsqueeze(0)  # [1, H, W, 2]
 
-    warped = F.grid_sample(t1, grid, mode="bilinear",
+    warped = F.grid_sample(t2, grid, mode="bilinear",
                            padding_mode="border", align_corners=True)
-    return float((warped - t2).abs().mean().item())
+    return float((warped - t1).abs().mean().item())
 
 
 def temporal_flow_score(frames, start: int, end: int,
                         sample_step: int = 4, device: str = None) -> float:
     """
-    Motion smoothness via RAFT optical-flow warp error (VBench formulation).
+    Estimate flow from each sampled frame to the following sampled frame.
+    Reconstruct the earlier frame by sampling the later frame at the
+    forward-displaced coordinates. Average absolute RGB errors in [0, 1].
 
-    Estimates dense optical flow between consecutive sampled frames using
-    RAFT (Teed & Deng, ECCV 2020), warps frame_i toward frame_{i+1}, and
-    measures the mean L1 photometric error.  Used as the motion-smoothness
-    metric in VBench (Huang et al., CVPR 2024).
-
-    Called twice per clip — once for the V phase [0, h_start] and once for
-    the R phase [r_start, N-1]; the D phase is excluded intentionally.
-
-    Score = exp(−mean_err / 0.15)  ∈  [0, 1].  Higher = smoother.
+    Sample every sample_step frames from start through end (inclusive).
+    The evaluator scores [0, h_start] and [r_start, N-1] independently.
+    Return exp(-mean_err / 0.15) or zero for fewer than three samples.
     """
-    model, device = _load_raft(device)
     idxs = list(frames.iter_indices(start, end, sample_step))
     if len(idxs) < 3:
         return 0.0
 
+    model, device = _load_raft(device)
     errs = [
         _warp_error(model, device, frames.get(idxs[i]), frames.get(idxs[i + 1]))
         for i in range(len(idxs) - 1)
     ]
-    mean_err = float(np.mean(errs)) if errs else 1.0
+    mean_err = float(np.mean(errs))
     return float(np.exp(-mean_err / 0.15))

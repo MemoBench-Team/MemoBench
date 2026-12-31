@@ -6,13 +6,13 @@ Aggregate per-model evaluation results into a ranked leaderboard table.
 
 | Category | Metric | Range | Description |
 |----------|--------|-------|-------------|
-| **Automated** | VisQual | 0–100 | Visual quality (CLIP-IQA+ + LAION aesthetic) |
-| | MotSmooth | 0–100 | Motion smoothness (RAFT optical flow) |
+| **Automated** | VisComp | 0–100 | Mean of normalized aesthetic and image-quality scores (`VisualQuality`) |
+| | MotSmooth | 0–100 | Motion smoothness from RAFT forward-flow reconstruction |
 | | ObjConsist | 0–100 | Object identity consistency (DINOv2) |
 | | 3DConsist | 0–100 | Geometric 3D consistency (Depth Anything V2) |
-| | CamCtrl | 0–100 | Camera controllability (ATE vs GT poses) |
-| | ImgReward | 0–100 | Image reward (human preference) |
-| **Object Memory** | ORS | 0–100 | Object Revisit Score (SAM-3 detection) |
+| | CamCtrl | 0–100 | Rotational ATE normalized by net GT rotation with a 10° floor |
+| | ImgReward | 0–100 | ImageReward on synthetic clips only |
+| **Object Memory** | ORS | 0–100 | Object Reappearance Score (pooled mean × 100) |
 | **Pixel Fidelity** | PSNR | dB | Peak signal-to-noise ratio |
 | | SSIM | 0–1 | Structural similarity |
 | | LPIPS ↓ | 0–1 | Perceptual distance (lower is better) |
@@ -26,6 +26,8 @@ Aggregate per-model evaluation results into a ranked leaderboard table.
 
 ### Build from evaluation outputs
 
+Run the commands below from the `leaderboard/` directory. The script uses the most recently modified `eval_*.csv` in each model directory. To evaluate both splits, use [Step 1](../docs/step1-details.md#output) with `--mode both` and save one combined file for each model.
+
 ```bash
 python leaderboard.py \
     --eval-dir path/to/outputs/ \
@@ -33,6 +35,13 @@ python leaderboard.py \
     --vqa-dir  path/to/vqa_results/ \
     --output   leaderboard.csv
 ```
+
+### Aggregation
+
+- `--subset all` (default) pools valid real and synthetic clips for each metric. ImageReward uses synthetic clips only. Use `--subset synthetic` or `--subset real` for a diagnostic view. Split filtering requires a `data_type` column in the per-clip CSVs. If a legacy file lacks this column, ensure its ImageReward scores cover synthetic clips only.
+- [ORS](../docs/step2-details.md#frame-selection-and-scoring) gives every valid clip equal weight, using the final synthetic frame or the mapped real reappearance window. The local display multiplies the pooled mean by 100. A local score of 58.2 corresponds to 0.582 in Table 2 and on the public leaderboard.
+- `--camctrl-scale percent` (default) reads CamCtrl on the current 0–100 scale. Use `--camctrl-scale fraction` only when all CamCtrl inputs use the older 0–1 scale. Convert mixed inputs to a single scale before aggregation.
+- `--load` reads a previously aggregated table. To change the subset or CamCtrl scale, rebuild from per-clip files.
 
 ### Display formats
 

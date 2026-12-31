@@ -99,13 +99,14 @@ _iqa_backend = None   # "clipiqa+" | "musiq" | "laplacian"
 
 def _load_iqa(device: str = None):
     global _iqa_metric, _iqa_device, _iqa_backend
-    if _iqa_metric is not None:
+    if _iqa_backend is not None and device in (None, _iqa_device):
         return _iqa_metric, _iqa_device, _iqa_backend
 
     if device is None:
         import torch
         device = "cuda" if torch.cuda.is_available() else "cpu"
     _iqa_device = device
+    _iqa_metric = None
 
     try:
         import pyiqa
@@ -150,7 +151,8 @@ def _iqa_single(metric, backend: str, device: str, img: np.ndarray) -> float:
         return float(np.clip(raw / 100.0, 0.0, 1.0))
 
 
-def image_quality_score(frames, sample_step: int = 5, device: str = None) -> float:
+def image_quality_score(frames, sample_step: int = 5, device: str = None,
+                        backend: str = "auto", return_backend: bool = False):
     """
     Perceptual image quality score in [0, 1]. Higher = better.
 
@@ -158,13 +160,20 @@ def image_quality_score(frames, sample_step: int = 5, device: str = None) -> flo
     model assessing perceptual quality via prompt-pair contrastive learning.
     Sensitive to blocking/mosaic, blur, noise, and compression artifacts.
     Also adopted by WorldScore (Duan et al., ICCV 2025).
-    Falls back to MUSIQ, then Laplacian sharpness.
+    Auto mode falls back to MUSIQ, then Laplacian sharpness. Explicit
+    laplacian mode needs no IQA weights. Optionally return (score, backend).
     """
-    metric, device, backend = _load_iqa(device)
+    if backend == "auto":
+        metric, device, backend = _load_iqa(device)
+    elif backend == "laplacian":
+        metric = None
+    else:
+        raise ValueError(f"Unknown IQA backend: {backend}")
     scores = []
     for idx in frames.iter_indices(0, frames.num_frames - 1, sample_step):
         scores.append(_iqa_single(metric, backend, device, frames.get(idx)))
-    return round(float(np.mean(scores)), 4) if scores else 0.0
+    score = round(float(np.mean(scores)), 4) if scores else 0.0
+    return (score, backend) if return_backend else score
 
 
 _ir_model = None

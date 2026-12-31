@@ -11,6 +11,7 @@ from datetime import datetime
 logging.getLogger().setLevel(logging.WARNING)
 logging.disable(logging.INFO)   # suppress per-clip tokenizer spam from open_clip/ImageReward
 
+from phases import REFERENCE_FRAMES, map_keyframes
 from automated.io.frames import FrameReader, VideoReader
 from automated.io.metadata import (
     load_intrinsics,
@@ -62,7 +63,6 @@ _RAW_NORM = {
     "GTRevisitSim":       (0,    1),   # CLIP sim: generated R-phase vs GT R-phase
     "ObjIdentityMean":    (0,    1),   # object-centric patch-token sim (mean)
     "ObjIdentityMin":     (0,    1),   # object-centric patch-token sim (min)
-    "CameraControllability": (0, 1),  # geodesic rotation error → exp score
     # GT_R_PSNR / GT_R_SSIM / GT_R_LPIPS are reported as raw values (no fixed range)
 }
 
@@ -73,7 +73,7 @@ _COMPOSITE_COLS = [
     "Geo3DConsistency",
     "GTRevisitSim",             # CLIP sim: generated R-phase vs GT R-phase frames
     "ImageRewardScore",         # human preference score (NaN when no prompt → skipped in mean)
-    "CameraControllability",    # geodesic rotation score in [0,1] (NaN for N/A models)
+    "CameraControllability",    # percentage after _compute_composite
 ]
 
 
@@ -117,9 +117,11 @@ def _compute_composite(df: pd.DataFrame) -> pd.DataFrame:
     elif has_obj_mean:
         df["ObjIdentityConsistency"] = df["ObjIdentityMean_pct"].round(2)
 
-    # CameraControllability — geodesic rotation score (NaN for N/A models)
-    if "CameraControllability_pct" in df.columns:
-        df["CameraControllability"] = df["CameraControllability_pct"].round(2)
+    # CameraControllability — output percentage (NaN for invalid estimates)
+    if "CameraControllability" in df.columns:
+        coverage = pd.to_numeric(df["CameraControllability"], errors="coerce")
+        df["CameraControllability_pct"] = coverage.clip(0, 1) * 100
+        df["CameraControllability"] = df["CameraControllability_pct"]
 
     return df
 
@@ -147,7 +149,7 @@ def load_keyframe_map_synthetic() -> dict:
         result[vid] = {
             "h_start": h,
             "r_start": r,
-            "prompt":  str(row.get("prompt", "")).strip(),
+            "prompt":  "" if pd.isna(row.get("prompt")) else str(row["prompt"]).strip(),
         }
     return result
 
@@ -260,18 +262,6 @@ def load_prompt_map_real(prompt_src: str) -> dict:
         if prompt and prompt.lower() != "nan":
             result[clip_id] = prompt
     return result
-
-
-def map_keyframes(h_gt: int, r_gt: int, gt_total: int, gen_total: int) -> tuple:
-    """
-    Scale GT keyframe indices to generated video frame space.
-    Ensures at least 2 frames exist in each of the V and R phases.
-    """
-    h = round(h_gt / gt_total * gen_total)
-    r = round(r_gt / gt_total * gen_total)
-    h = max(2, min(h, gen_total - 4))
-    r = max(h + 2, min(r, gen_total - 1))
-    return int(h), int(r)
 
 
 _CLIP_NAME_RE = re.compile(r"^(.+)_(\d+)$")
@@ -530,6 +520,9 @@ def main():
                     help="Resize frames to this max side length. Default: 640.")
     ap.add_argument("--sample_step", type=int, default=4,
                     help="Frame step for temporal + quality metrics. Default: 4.")
+    ap.add_argument("--iqa-backend", choices=["auto", "laplacian"], default="auto",
+                    help="Image-quality component: auto (CLIP-IQA+, MUSIQ, then Laplacian) "
+                         "or explicit Laplacian sharpness. CSV records the resolved backend.")
     ap.add_argument("--device", default=None,
                     help="Device: 'cuda', 'cuda:1', 'cpu'. Default: auto-detect.")
     ap.add_argument("--out_csv", default=None,
@@ -558,17 +551,17 @@ def main():
         print("No matching clips found. Check --clip / --scene or your data paths.")
         return
 
-    os.makedirs(OUT_DIR, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_csv   = args.out_csv or os.path.join(OUT_DIR, f"eval_{args.mode}_{timestamp}.csv")
 
+    os.makedirs(os.path.dirname(os.path.abspath(out_csv)), exist_ok=True)
     print(f"Evaluating {len(clips)} clip(s) [{args.mode}] → {out_csv}")
 
     rows = []
     for clip in tqdm(clips, desc="Evaluating"):
         try:
             row = _eval_clip(clip, args.max_side, args.sample_step, args.device,
-                             camera_ctrl=args.camera_ctrl)
+                             camera_ctrl=args.camera_ctrl, iqa_backend=args.iqa_backend)
         except Exception as e:
             print(f"\n[WARN] {clip['id']} failed: {e}")
             row = {"id": clip["id"], "scene": clip["scene"],
@@ -576,12 +569,13 @@ def main():
         rows.append(row)
 
     df = pd.DataFrame(rows)
+    df["protocol"] = "v7"
 
     # Normalize raw diagnostics → 0-100
     for metric, (lo, hi) in _RAW_NORM.items():
         if metric in df.columns:
             df[f"{metric}_pct"] = (
-                (df[metric] - lo) / (hi - lo) * 100
+                (pd.to_numeric(df[metric], errors="coerce") - lo) / (hi - lo) * 100
             ).clip(0, 100).round(1)
 
     df = _compute_composite(df)
@@ -592,9 +586,13 @@ def main():
     present = [c for c in _COMPOSITE_COLS if c in df.columns]
     print("\nComposite metrics (0-100):")
     if present:
-        print(df[present].mean(skipna=True).round(2).to_string())
+        summary = df[present].mean(skipna=True)
+        if "ImageRewardScore" in present:
+            summary["ImageRewardScore"] = df.loc[df["data_type"] == "synthetic", "ImageRewardScore"].mean()
+            print("ImageRewardScore uses synthetic clips only.")
+        print(summary.round(2).to_string())
 
-    print("\nDiagnostic means (raw):")
+    print("\nDiagnostic means (all available clips):")
     diag_cols = [
         "AestheticScore", "ImageQuality",
         "ObjIdentityMean", "ObjIdentityMin",
@@ -613,7 +611,7 @@ def main():
 
 
 def _eval_clip(clip: dict, max_side: int, sample_step: int, device: str,
-               camera_ctrl: bool = False) -> dict:
+               camera_ctrl: bool = False, iqa_backend: str = "auto") -> dict:
     data_type = clip["data_type"]
 
     # --- Intrinsics and GT frame count ---
@@ -628,9 +626,11 @@ def _eval_clip(clip: dict, max_side: int, sample_step: int, device: str,
     gen = _make_reader(clip, max_side=max_side)
     N   = gen.num_frames
 
-    # --- Scale GT keyframe indices → generated video frame space ---
+    # Only use the annotation time base for the generated phase boundaries.
+    # Pixel fidelity still indexes the frames in the released GT media.
+    phase_frames = REFERENCE_FRAMES[clip["id"]]
     h_start, r_start = map_keyframes(
-        clip["h_start_gt"], clip["r_start_gt"], gt_total, N
+        clip["h_start_gt"], clip["r_start_gt"], phase_frames, N
     )
 
     # 1. Motion smoothness — V + R phases only (D phase excluded)
@@ -645,7 +645,8 @@ def _eval_clip(clip: dict, max_side: int, sample_step: int, device: str,
 
     # 3. Visual quality (aesthetic + sharpness, full video)
     aes = aesthetic_score(gen, sample_step=sample_step, device=device)
-    iq  = image_quality_score(gen, sample_step=sample_step, device=device)
+    iq, backend = image_quality_score(gen, sample_step=sample_step, device=device,
+                                      backend=iqa_backend, return_backend=True)
 
     # 4. Object-centric identity consistency — DINOv2 patch tokens (top-40% stable patches)
     obj_id_res = object_centric_identity_consistency(gen, n_sample=9, device=device,
@@ -728,8 +729,7 @@ def _eval_clip(clip: dict, max_side: int, sample_step: int, device: str,
         gt_all_psnr = gt_all_ssim = gt_all_lpips = None
 
     # 10. Camera Controllability — geodesic rotation error vs GT poses
-    #     Only computed when --camera_ctrl is passed (lingbot-world, wan2.2).
-    #     N/A for matrix-game (keyboard/mouse input) and open-sora (no camera control).
+    #     Applies to all model interfaces when valid poses are available.
     cam_ctrl_score   = None
     mean_rot_err     = None
     ate_rot_deg      = None
@@ -760,11 +760,13 @@ def _eval_clip(clip: dict, max_side: int, sample_step: int, device: str,
         "h_start":    h_start,
         "r_start":    r_start,
         "gt_frames":  gt_total,
+        "phase_reference_frames": phase_frames,
         # Motion (V+R only)
         "TemporalScore": round(temp_score, 4),
         # Visual quality
         "AestheticScore": aes,
         "ImageQuality":   iq,
+        "ImageQualityBackend": backend,
         # Object-centric identity (R phase) — patch tokens, top-40%
         "ObjIdentityMean": obj_id_res["obj_identity_consistency"],
         "ObjIdentityMin":  obj_id_res["obj_min_identity_consistency"],
@@ -787,7 +789,7 @@ def _eval_clip(clip: dict, max_side: int, sample_step: int, device: str,
         "GT_ALL_PSNR":   gt_all_psnr,    # whole-video pixel PSNR
         "GT_ALL_SSIM":   gt_all_ssim,    # whole-video SSIM
         "GT_ALL_LPIPS":  gt_all_lpips,   # whole-video LPIPS (lower=better)
-        # Camera Controllability (None unless --camera_ctrl passed)
+        # Camera Controllability (None without a valid estimate)
         "CameraControllability": cam_ctrl_score,   # ATE-based rotation coverage [0,1]
         "ATE_RotDeg":            ate_rot_deg,       # ATE rotation RMSE in degrees
         "TotalGT_RotDeg":        total_gt_rot_deg,  # end-to-end GT rotation in degrees

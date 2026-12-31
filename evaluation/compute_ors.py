@@ -6,17 +6,20 @@ import glob
 import argparse
 import numpy as np
 import pandas as pd
-from pathlib import Path
 from PIL import Image
 from tqdm import tqdm
+
+if __package__:
+    from .phases import REFERENCE_FRAMES, map_keyframes
+else:
+    from phases import REFERENCE_FRAMES, map_keyframes
 
 os.environ['OPENCV_IO_ENABLE_OPENEXR'] = '1'
 # Add SAM-3 to path — update to your SAM-3 installation directory
 sys.path.insert(0, os.environ.get("SAM3_DIR", "third_party/sam3"))
 import cv2
 
-GT_SYNTHETIC       = "data/Synthetic_processed"
-GT_REAL            = "data/Real_Raw"
+ORS_PROTOCOL       = "v7"
 KF_SYN_XLS         = "data/Synthetic_processed/Synthetic_ExitReenter.xlsx"
 KF_REAL_XLS        = "data/Real_Raw/Real_ExitReenter.xlsx"
 SAM3_OUT_SYN       = "data/sam3_output/synthetic"
@@ -97,44 +100,6 @@ def load_keyframe_map_real() -> dict:
             continue
         result[clip_id] = {"h_start": h, "r_start": r}
     return result
-
-
-def map_keyframes(h_gt, r_gt, gt_total, gen_total):
-    """Scale GT keyframe indices to generated video frame space."""
-    h = round(h_gt / gt_total * gen_total)
-    r = round(r_gt / gt_total * gen_total)
-    h = max(2, min(h, gen_total - 4))
-    r = max(h + 2, min(r, gen_total - 1))
-    return int(h), int(r)
-
-
-def gt_frame_count_synthetic(scene, clip_name):
-    clip_dir = os.path.join(GT_SYNTHETIC, scene, clip_name)
-    clip_n   = str(int(clip_name.rsplit("_", 1)[1]))
-    # released layout: {clip}/{n}/intrinsics.npy (one row per GT frame)
-    for intr_path in (os.path.join(clip_dir, clip_n, "intrinsics.npy"),
-                      os.path.join(clip_dir, "intrinsics.npy")):
-        if os.path.exists(intr_path):
-            return np.load(intr_path).shape[0]
-    # fallback: count GT RGB frames
-    rgb_dir = os.path.join(clip_dir, f"RGB{clip_n}")
-    if os.path.isdir(rgb_dir):
-        n = sum(1 for f in os.listdir(rgb_dir)
-                if f.lower().endswith((".jpg", ".jpeg", ".png")))
-        if n > 0:
-            return n
-    return None
-
-
-def gt_frame_count_real(clip_id):
-    # released layout: count extracted GT frames in FRAMES/
-    frames_dir = os.path.join(GT_REAL, clip_id, "FRAMES")
-    if os.path.isdir(frames_dir):
-        n = sum(1 for f in os.listdir(frames_dir)
-                if f.lower().endswith((".jpg", ".jpeg", ".png")))
-        if n > 0:
-            return n
-    return None
 
 
 def load_sam3_metadata():
@@ -334,25 +299,24 @@ def compute_ors_for_clip(processor, frame_paths_or_arrays, r_start,
     """
     Detection-based ORS for a single clip.
 
-    Runs SAM-3 on each R-phase frame to check if the target object is detected.
+    Runs SAM-3 from the first selected frame through the final frame.
     ORS = detection_rate × mean_confidence.
 
     Args:
         processor: SAM-3 processor
         frame_paths_or_arrays: list of frame file paths, or list of BGR arrays
-        r_start: R-phase start frame index
+        r_start: last frame for synthetic clips, mapped reappearance index for real clips
         prompt_str: text prompt for SAM-3
         is_bgr_arrays: True if frame_paths_or_arrays contains BGR arrays
 
     Returns:
-        dict with: ors, detection_rate, mean_confidence, n_r_frames, n_detected
+        dict of scores and counts, or None if any sampled frame is unreadable
     """
     n_total = len(frame_paths_or_arrays)
-    r_frames_indices = list(range(r_start, n_total))
+    r_frames_indices = range(r_start, n_total)
 
-    if not r_frames_indices:
-        return {"ors": 0.0, "detection_rate": 0.0, "mean_confidence": 0.0,
-                "n_r_frames": 0, "n_detected": 0}
+    if r_start < 0 or not r_frames_indices:
+        raise ValueError(f"Invalid ORS start {r_start} for {n_total} generated frames")
 
     n_detected = 0
     confidences = []
@@ -363,7 +327,7 @@ def compute_ors_for_clip(processor, frame_paths_or_arrays, r_start,
         else:
             frame = cv2.imread(frame_paths_or_arrays[idx])
         if frame is None:
-            continue
+            return None  # corrupt media is not a failed detection
 
         detected, confidence = run_sam3_on_frame(processor, frame, prompt_str)
         if detected:
@@ -385,7 +349,7 @@ def compute_ors_for_clip(processor, frame_paths_or_arrays, r_start,
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Compute Object Revisit Score (ORS)")
+    parser = argparse.ArgumentParser(description="Compute Object Reappearance Score (ORS)")
     parser.add_argument(
         "--model-name", required=True,
         choices=list(MODEL_CONFIGS.keys()) + ["all"],
@@ -397,7 +361,7 @@ def parse_args():
     )
     parser.add_argument(
         "--skip-existing", action="store_true",
-        help="Skip clips that already have a score in the output CSV."
+        help="Resume from an ORS CSV written with the same evaluation protocol."
     )
     return parser.parse_args()
 
@@ -409,10 +373,24 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
 
     out_csv = os.path.join(out_dir, "ors_scores.csv")
 
-    existing = set()
+    existing = {}
+    existing_columns = None
     if args.skip_existing and os.path.exists(out_csv):
-        for row in csv.DictReader(open(out_csv)):
-            existing.add(row["clip_id"])
+        with open(out_csv, newline="") as f:
+            reader = csv.DictReader(f)
+            existing_columns = reader.fieldnames
+            if "protocol" not in (existing_columns or []):
+                raise ValueError(f"Unversioned ORS file {out_csv}. Recompute in a new --output-dir.")
+            for row in reader:
+                if row["protocol"] != ORS_PROTOCOL:
+                    raise ValueError(f"Incompatible ORS protocol in {out_csv}. Use a new --output-dir.")
+                key = row["clip_id"]
+                if key in existing:
+                    raise ValueError(f"Duplicate clip {key} in {out_csv}")
+                score = float(row["ors"])
+                if not 0 <= score <= 1:
+                    raise ValueError(f"Invalid ORS for {key} in {out_csv}")
+                existing[key] = score
 
     results = []
     total = failed = skipped = 0
@@ -429,15 +407,9 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
             continue
         scene = m.group(1)
 
-        if clip_id not in kf_syn:
+        if clip_id not in kf_syn or clip_id not in REFERENCE_FRAMES:
             failed += 1
             continue
-        kf = kf_syn[clip_id]
-        n_gt = gt_frame_count_synthetic(scene, clip_id)
-        if n_gt is None:
-            failed += 1
-            continue
-
         frame_paths = find_gen_frames(config["synthetic"], clip_id)
         is_bgr = False
         if frame_paths is None:
@@ -449,13 +421,20 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
             is_bgr = True
 
         n_gen = len(frame_paths)
-        _, r_start = map_keyframes(kf["h_start"], kf["r_start"], n_gt, n_gen)
+        if not n_gen:
+            failed += 1
+            continue
+        # The synthetic ORS protocol scores only the final generated frame.
+        r_start = n_gen - 1
 
         phrase = extract_subject_phrase(meta["prompt"])
         prompt = phrase if phrase else meta["subject"]
 
         ors = compute_ors_for_clip(processor, frame_paths, r_start,
                                     prompt, is_bgr_arrays=is_bgr)
+        if ors is None:
+            failed += 1
+            continue
 
         results.append({
             "clip_id": clip_id, "data_type": "synthetic", "scene": scene,
@@ -463,6 +442,7 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
             "ors": ors["ors"], "detection_rate": ors["detection_rate"],
             "mean_confidence": ors["mean_confidence"],
             "n_r_frames": ors["n_r_frames"], "n_detected": ors["n_detected"],
+            "protocol": ORS_PROTOCOL,
         })
 
     real_items = sorted(real_meta.items())
@@ -472,14 +452,11 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
             skipped += 1
             continue
 
-        if clip_id not in kf_real:
+        if clip_id not in kf_real or clip_id not in REFERENCE_FRAMES:
             failed += 1
             continue
         kf = kf_real[clip_id]
-        n_gt = gt_frame_count_real(clip_id)
-        if n_gt is None:
-            failed += 1
-            continue
+        n_gt = REFERENCE_FRAMES[clip_id]
 
         frame_paths = find_gen_frames_real(config["real"], clip_id)
         is_bgr = False
@@ -492,12 +469,18 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
             is_bgr = True
 
         n_gen = len(frame_paths)
+        if n_gen < 6:
+            failed += 1
+            continue
         _, r_start = map_keyframes(kf["h_start"], kf["r_start"], n_gt, n_gen)
 
         prompt = meta["subject"]
 
         ors = compute_ors_for_clip(processor, frame_paths, r_start,
                                     prompt, is_bgr_arrays=is_bgr)
+        if ors is None:
+            failed += 1
+            continue
 
         results.append({
             "clip_id": clip_id, "data_type": "real", "scene": "real",
@@ -505,12 +488,15 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
             "ors": ors["ors"], "detection_rate": ors["detection_rate"],
             "mean_confidence": ors["mean_confidence"],
             "n_r_frames": ors["n_r_frames"], "n_detected": ors["n_detected"],
+            "protocol": ORS_PROTOCOL,
         })
 
     if results:
         fieldnames = results[0].keys()
 
-        if args.skip_existing and os.path.exists(out_csv):
+        if existing_columns is not None:
+            if list(fieldnames) != existing_columns:
+                raise ValueError(f"Incompatible ORS columns in {out_csv}. Use a new --output-dir.")
             with open(out_csv, 'a', newline='') as f:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writerows(results)
@@ -520,17 +506,10 @@ def run_model(model_name, processor, syn_meta, real_meta, kf_syn, kf_real, args)
                 writer.writeheader()
                 writer.writerows(results)
 
-    if results:
-        syn_scores = [r["ors"] for r in results if r["data_type"] == "synthetic"]
-        real_scores = [r["ors"] for r in results if r["data_type"] == "real"]
-        all_scores = [r["ors"] for r in results]
-        print(f"\n{'='*60}")
-        print(f"[{model_name}] SUMMARY")
-        if syn_scores:
-            print(f"  Synthetic  ORS mean: {np.mean(syn_scores):.4f}  ({len(syn_scores)} clips)")
-        if real_scores:
-            print(f"  Real       ORS mean: {np.mean(real_scores):.4f}  ({len(real_scores)} clips)")
-        print(f"  Overall    ORS mean: {np.mean(all_scores):.4f}  ({len(all_scores)} clips)")
+    # Pool both splits with one vote per clip, including resumed scores.
+    all_scores = list(existing.values()) + [row["ors"] for row in results]
+    if all_scores:
+        print(f"  Overall ORS mean: {np.mean(all_scores):.4f}  ({len(all_scores)} clips)")
         print(f"  Saved → {out_csv}")
 
     print(f"\n  total={total}  processed={len(results)}  skipped={skipped}  failed={failed}")

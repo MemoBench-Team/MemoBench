@@ -5,6 +5,16 @@ It tests whether models can faithfully regenerate objects after they leave and r
 
 The benchmark includes **360 clips** (196 synthetic + 164 real-world) spanning diverse scenes and physical state-change processes, evaluated across **14 metrics** covering visual quality, temporal consistency, geometric fidelity, object permanence, camera controllability, and VQA-based reasoning.
 
+## Updates
+
+### 2026-12-30 · Automated evaluation update for the v7 draft
+
+**The 360 generation inputs are unchanged.** Reuse your generated videos and rerun automated evaluation and ORS in fresh output directories. Compare results from the same evaluation version.
+
+- **Motion Smoothness.** We corrected RAFT input normalization and the direction of frame warping, then rescored all ten baselines for the draft.
+- **CamCtrl and ImageReward.** We recalculated the two Hunyuan baselines using the net rotation in Eq. (7) with a 10° floor and five frames per synthetic clip for ImageReward. The local leaderboard now treats CamCtrl as a percentage and excludes real clips from ImageReward.
+- **Phase timing and ORS.** Phase boundaries now use the annotation frame counts. ORS scores the final generated frame for synthetic clips and the reappearance phase for real clips. The overall score still gives each valid clip equal weight across both splits.
+
 ## Table of Contents
 
 - [Installation](#installation)
@@ -13,7 +23,7 @@ The benchmark includes **360 clips** (196 synthetic + 164 real-world) spanning d
 - [Output Directory Structure](#output-directory-structure)
 - [Running Evaluation](#running-evaluation)
   - [Step 1: Automated Metrics](#step-1-automated-metrics)
-  - [Step 2: Object Revisit Score (ORS)](#step-2-object-revisit-score-ors)
+  - [Step 2: Object Reappearance Score (ORS)](#step-2-object-reappearance-score-ors)
   - [Step 3: VQA Evaluation](#step-3-vqa-evaluation)
 - [Leaderboard](#leaderboard)
 - [Metrics Reference](docs/metrics-reference.md)
@@ -48,7 +58,7 @@ cd third_party/map-anything
 pip install -e .
 cd ../..
 
-# SAM-3 (required for Object Revisit Score)
+# SAM-3 (required for Object Reappearance Score)
 git clone https://github.com/facebookresearch/sam3.git third_party/sam3
 cd third_party/sam3
 pip install -e .
@@ -151,7 +161,7 @@ MemoBench/
 **Key files explained:**
 - `Synthetic_ExitReenter.xlsx` (under `Synthetic_processed/`) / `Real_ExitReenter.xlsx` (under `Real_Raw/`): Define the V-D-R phase boundaries per clip — the frame where the object leaves the FOV and the frame where it returns. The two files use different column names: the synthetic sheet uses `exits` / `re-enter`, the real sheet uses `exit` / `reenter`. These are in GT frame space and are automatically scaled to match the generated video's frame count. **These sheets are used at evaluation time only** — they are not model inputs. Note that `Real_ExitReenter.xlsx` has no `prompt` column: the per-clip generation inputs for the Real split (text prompt + reference first frame) live in `data/sam3_metadata/real_metadata.csv` (see [Inference Protocol](#inference-protocol)).
 - `{n}/poses.npy` (synthetic) / `Real_Raw/{id}/raw/{id}_mapanything.npz` (real): GT camera poses. Synthetic poses come from the UE5 renderer (with the raw camera track in `camera_full{n}.csv`). Real-world GT poses and intrinsics are pre-estimated using MapAnything and shipped per clip in the `raw/` subfolder — you do not need to run MapAnything on GT videos yourself.
-- `sam3_metadata/*.csv`: Per-clip metadata serving two roles. (1) **Generation inputs**: the `prompt` column holds the full text prompt for each clip, and the reference first frame is given by `exr_path` (synthetic — historical column name, the path points to the first `RGB{n}/` JPG) / `full_image_path` (real) — see [Inference Protocol](#inference-protocol). (2) **Evaluation**: the `subject` column (e.g., "fox", "person in silver suit") is used as the SAM-3 text prompt for ORS.
+- `sam3_metadata/*.csv`: Per-clip metadata serving two roles. (1) **Generation inputs**: the `prompt` column holds the full text prompt for each clip, and the reference first frame is given by `exr_path` (synthetic — historical column name, the path points to the first `RGB{n}/` JPG) / `full_image_path` (real) — see [Inference Protocol](#inference-protocol). (2) **Evaluation**: ORS uses the `subject` column for real clips. For synthetic clips, it extracts the subject phrase from the prompt and falls back to `subject`.
 - `vqa_questions/*-questions.csv`: Pre-generated and filtered Yes/No question banks (6 per dimension × 4 dimensions).
 - `vqa_questions/failure-cases.csv`: The clip list the VQA step iterates (columns: `scene`, `video_id`, `hint`, `folder`, `Finished`, `prompt`). `folder` is the generated-frames directory name for each clip; `llm-vqa.py` reads this file by default via `--cases-csv`.
 
@@ -159,7 +169,7 @@ MemoBench/
 
 ## Inference Protocol
 
-How to generate videos for MemoBench with your own model. The rule: **every model is conditioned on the same first frame + text prompt; models that support camera conditioning additionally receive the GT trajectory.** Keeping these inputs identical across models is what makes results comparable.
+Use the reference first frame for each clip and the supplied prompt where supported. In the paper, C+TI2V includes models that receive camera poses or actions derived from the trajectory. TI2V baselines use the first frame and prompt without explicit pose or action inputs.
 
 **Per-clip generation inputs:**
 
@@ -172,7 +182,8 @@ How to generate videos for MemoBench with your own model. The rule: **every mode
 
 - **CI2V (camera-controllable image-to-video)**: first frame + prompt + GT camera trajectory.
 - **Explicit-3D view synthesis**: first frame + explicit GT camera poses.
-- **I2V / TI2V (no camera support)**: first frame + prompt only. Do not feed camera information. Such models are still scored on Camera Controllability and Instruction Following (and will score low there) — that is expected and reported as-is.
+- **Action-conditioned models** receive actions derived from the supplied trajectory.
+- **I2V / TI2V without explicit controls** use the first frame and prompt only. We still evaluate Camera Controllability and Instruction Following.
 
 Notes:
 
@@ -251,12 +262,17 @@ python evaluation/run_eval.py \
     --gen_root output/my-model/Real
 ```
 
-**Evaluate both at once:**
+**Evaluate both splits for the local leaderboard**
+
+Use the same model name in the output directory and the ORS and VQA steps. The leaderboard reads the newest `eval_*.csv` in each model subdirectory. Use one combined file to include both splits.
+
 ```bash
+mkdir -p outputs/MyModel
 python evaluation/run_eval.py \
     --mode both \
     --gen_root_syn output/my-model/Synthetic \
-    --gen_root_real output/my-model/Real
+    --gen_root_real output/my-model/Real \
+    --out_csv outputs/MyModel/eval_both.csv
 ```
 
 **Evaluate a single clip (useful for debugging):**
@@ -267,11 +283,15 @@ python evaluation/run_eval.py \
     --clip Barnyard_001
 ```
 
+The CSV records the evaluation `protocol` and the resolved `ImageQualityBackend`. Use `--iqa-backend laplacian` for the sharpness measure described in the supplement. The default `auto` tries CLIP-IQA+, MUSIQ, then Laplacian sharpness. Compare visual composites only when the backend matches.
+
 For all command-line options, output format, and implementation details, see [Step 1 Supplementary Details](docs/step1-details.md).
 
-### Step 2: Object Revisit Score (ORS)
+### Step 2: Object Reappearance Score (ORS)
 
 ORS measures whether the model regenerates the target object when the camera returns in the R-phase. It uses SAM-3 text-prompted segmentation with the object description from `data/sam3_metadata/`.
+
+For synthetic clips, score the last generated frame. For real clips, score the mapped return frame through the end. Both evaluation steps use [the reference frame counts](evaluation/phase_reference_counts.csv) for phase mapping (synthetic MP4 lengths and real timestamp counts). Use `--skip-existing` only with v7 ORS files for the same outputs.
 
 **Before running**, register your model in `compute_ors.py` by adding an entry to the `MODEL_CONFIGS` dict:
 ```python
@@ -360,6 +380,8 @@ For all command-line options, output format, and implementation details, see [St
 
 ## Leaderboard
 
+The local script displays ORS on a 0–100 scale. The public leaderboard and Table 2 use 0–1. For example, 58.2 locally corresponds to 0.582 online.
+
 After completing all three evaluation steps, aggregate results into a unified leaderboard:
 
 ```bash
@@ -369,6 +391,8 @@ python leaderboard/leaderboard.py \
     --vqa-dir   vqa_results/ \
     --output    leaderboard.csv
 ```
+
+The default `--subset all` pools valid clips across both splits. Use `--subset synthetic` or `--subset real` for diagnostics. Use `--camctrl-scale fraction` only for older per-clip CSVs that store CamCtrl in [0, 1].
 
 The leaderboard script automatically:
 - Loads the latest eval CSV per model from `--eval-dir/{model}/eval_*.csv`
